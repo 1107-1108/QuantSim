@@ -1,0 +1,8 @@
+{
+  "seq": 1,
+  "condition": "ORDER",
+  "orderBatch": [
+    {"symbol": "AAPL", "side": "BUY", "type": "MARKET", "qty": 100.0},
+    {"symbol": "MSFT", "side": "SELL", "type": "LIMIT", "qty": 20.5, "limit_price": 305.5}
+  ]
+}
