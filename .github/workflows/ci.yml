@@ -28,8 +28,102 @@ jobs:
       - name: Verify go.mod/ go.sum in sync
         run: go -C internal mod verify
 
-      - name: Test
-        run: go -C internal test ./... -count=1
+      # 一次运行同时产出逐包覆盖率(stdout)与合并 profile(供 total 计算)
+      - name: Test with coverage
+        run: go -C internal test ./... -count=1 -cover -coverprofile=cover.out | tee test-output.txt
+
+      # 覆盖率门禁(见 docs/TEST-PLAN.md 3.10):
+      # - 核心包 matcher/portfolio >= 95%
+      # - 其余业务包 >= 80%
+      # - main 为装配根,由 L4 端到端兜底,豁免逐包门禁
+      # - 总体语句覆盖 >= 80%
+      - name: Coverage gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+          check_floor() {  # $1=包名 $2=门禁百分比
+            local line cov
+            line=$(grep -E "^ok[[:space:]]+FinanceSimulator/$1[[:space:]]" test-output.txt || true)
+            cov=$(grep -oE 'coverage: [0-9.]+' <<< "$line" | grep -oE '[0-9.]+' || true)
+            if [[ -z "$cov" ]]; then
+              echo "::error::package $1: coverage data missing"
+              failed=1
+              return
+            fi
+            if awk -v c="$cov" -v f="$2" 'BEGIN{exit !(c+0 >= f)}'; then
+              echo "package $1: ${cov}% (floor $2%) OK"
+            else
+              echo "::error::package $1: ${cov}% below floor $2%"
+              failed=1
+            fi
+          }
+          check_floor matcher 95
+          check_floor portfolio 95
+          check_floor backtest 80
+          check_floor storage 80
+          check_floor worker 80
+          check_floor datasource 80
+          total=$(go -C internal tool cover -func=cover.out | awk '/^total:/ {gsub("%","",$3); print $3}')
+          if awk -v t="$total" 'BEGIN{exit !(t+0 >= 80)}'; then
+            echo "total coverage: ${total}% (floor 80%) OK"
+          else
+            echo "::error::total coverage ${total}% below floor 80%"
+            failed=1
+          fi
+          exit "$failed"
+
+  python-test:
+    name: Python Worker Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # 与本文件 static-analysis 任务的 setup-go@v7 一致使用 tag
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            python-worker/requirements.txt
+            python-worker/requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r python-worker/requirements.txt -r python-worker/requirements-dev.txt
+
+      # 行覆盖门禁 80%(docs/TEST-PLAN.md T1 出口标准);
+      # python-worker/.coveragerc 排除 tests/,门禁只衡量 production 模块行覆盖
+      - name: Test with coverage
+        run: python -m pytest --cov=. --cov-report=term-missing --cov-fail-under=80
+        working-directory: python-worker
+
+  integration:
+    name: Integration Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: internal/go.mod
+          cache: true
+          cache-dependency-path: internal/go.sum
+
+      # worker 链路集成测试会拉起真实 Python 子进程
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install worker dependencies
+        run: pip install -r python-worker/requirements.txt
+
+      # 集成与端到端测试用 //go:build integration tag 隔离(docs/TEST-PLAN.md 3.4);
+      # 当前覆盖 storage/worker 链路与 E2E golden(internal/{storage,worker}/integration_test.go、e2e_integration_test.go)
+      - name: Integration tests
+        run: go -C internal test ./... -count=1 -tags=integration
 
   static-analysis:
     name: Static Analysis
@@ -46,9 +140,15 @@ jobs:
       - name: go vet
         run: go -C internal vet ./...
 
+      # 格式不符即阻塞(docs/TEST-PLAN.md T1:由允许失败转为阻塞)
       - name: gofmt check
-        continue-on-error: true
-        run: gofmt -l $(find internal -name '*.go')
+        run: |
+          unformatted=$(gofmt -l $(find internal -name '*.go'))
+          if [[ -n "$unformatted" ]]; then
+            echo "::error::gofmt check failed for:"
+            echo "$unformatted"
+            exit 1
+          fi
 
   dependency-scan:
     name: Dependency Vuln Scan

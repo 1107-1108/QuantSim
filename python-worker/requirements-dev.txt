@@ -1,0 +1,4 @@
+# 开发与测试依赖，不进入运行时/Docker 镜像
+# 运行时依赖见 requirements.txt
+pytest>=8.0
+pytest-cov>=5.0

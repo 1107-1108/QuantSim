@@ -1,0 +1,3 @@
+# coverage.py 配置：门禁只衡量 production 模块，tests/ 不计入覆盖率分母
+[run]
+omit = tests/*

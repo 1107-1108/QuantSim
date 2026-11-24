@@ -3,4 +3,6 @@
 .DS_Store
 docs/
 .superpowers
-python-worker/__pycache__
+__pycache__/
+# Python 覆盖率数据文件
+.coverage
