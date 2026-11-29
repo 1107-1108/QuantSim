@@ -11,7 +11,7 @@ import (
 
 // RunPython 使用一个 Python worker 执行整个回测的策略回调。session 为 nil 时使用默认配置。
 // 当前将 Run 接收的成交时原价行情原样发给 Python。策略订单仍由 Run 校验、排队和撮合。
-func RunPython(ctx context.Context, account portfolio.Account, bars []SymbolBar, session *worker.Session, splits ...datasource.CorporateAction) (Result, error) {
+func RunPython(ctx context.Context, account portfolio.Account, bars []SymbolBar, session *worker.Session, corporateActions ...datasource.CorporateAction) (Result, error) {
 	if session == nil {
 		session = &worker.Session{}
 	}
@@ -58,7 +58,7 @@ func RunPython(ctx context.Context, account portfolio.Account, bars []SymbolBar,
 			return intents, nil
 		}
 		var runErr error
-		result, runErr = Run(ctx, account, bars, onBar, splits...)
+		result, runErr = Run(ctx, account, bars, onBar, corporateActions...)
 		return runErr
 	})
 	if err != nil {

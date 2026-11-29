@@ -233,6 +233,52 @@ func TestRunAppliesSplitBeforeStrategyAndResizesPendingOrder(t *testing.T) {
 	}
 }
 
+func TestRunAppliesDividendCashBeforeStrategy(t *testing.T) {
+	friday := time.Date(2020, 8, 28, 13, 30, 0, 0, time.UTC)
+	monday := friday.AddDate(0, 0, 3)
+	account, _, err := portfolio.ApplyFill(initialAccount(t, 1000), portfolio.Fill{
+		Seq: 1, Symbol: "AAPL", Side: portfolio.SideBuy, Qty: 1, Price: 400, Time: friday.Add(-time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bars := []backtest.SymbolBar{
+		quote("AAPL", friday, 400, 400),
+		quote("AAPL", monday, 395, 395), // 除息日市价回落，分红现金恰好补回净值。
+	}
+	dividend := datasource.CorporateAction{
+		Symbol: "AAPL", Type: datasource.ActionDividend, Date: monday.Add(-time.Hour), CashPerShare: 5,
+	}
+	onBar := func(_ context.Context, item backtest.SymbolBar, snapshot portfolio.Account) ([]matcher.Order, error) {
+		if item.Bar.Time.Equal(friday) {
+			return []matcher.Order{marketBuy("AAPL")}, nil
+		}
+		// 分红只覆盖除息日前已持有的 1 股；当天才成交的买入不分享分红。
+		if item.Bar.Time.Equal(monday) && (snapshot.Cash() != 210 || snapshot.PositionQty("AAPL") != 2) {
+			t.Errorf("dividend-date strategy saw cash=%g and shares=%g", snapshot.Cash(), snapshot.PositionQty("AAPL"))
+		}
+		return nil, nil
+	}
+
+	result, err := backtest.Run(t.Context(), account, bars, onBar, dividend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Fills) != 1 || result.Fills[0].Qty != 1 || result.Fills[0].Price != 395 || !result.Fills[0].Time.Equal(monday) {
+		t.Errorf("dividend must not resize pending orders, fills: %+v", result.Fills)
+	}
+	if len(result.Ledger) != 2 || result.Ledger[0].Type != portfolio.EntryDividend ||
+		result.Ledger[0].Qty != 1 || result.Ledger[0].Amount != 5 || result.Ledger[0].CashAfter != 605 {
+		t.Errorf("expected one dividend entry before the trade, got %+v", result.Ledger)
+	}
+	if result.Account.Cash() != 210 {
+		t.Errorf("final cash = %g, want 600 + 5 dividend - 395 fill = 210", result.Account.Cash())
+	}
+	if len(result.Equity) != 2 || result.Equity[0].Value != 1000 || result.Equity[1].Value != 1000 {
+		t.Errorf("equity must count dividend cash against the ex-dividend price drop: %+v", result.Equity)
+	}
+}
+
 func initialAccount(t *testing.T, cash float64) portfolio.Account {
 	t.Helper()
 	account, err := portfolio.NewAccount(cash)

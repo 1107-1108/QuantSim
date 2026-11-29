@@ -52,8 +52,9 @@ type Result struct {
 // 行情按时间非递减排列，同一标的在同一时间点最多一根 bar，价格采用成交时原价。
 // 同时可撮合的订单按提交顺序处理，策略按同一时间点的行情输入顺序调用。
 // 初始持仓需要在第一个时间点有收盘价。之后无新行情的持仓沿用上一次收盘价。
-// splits 是回测区间内且尚未计入初始账户的拆股事件，Date 表示生效时间。
-func Run(ctx context.Context, account portfolio.Account, bars []SymbolBar, onBar StrategyFunc, splits ...datasource.CorporateAction) (Result, error) {
+// corporateActions 是回测区间内且尚未计入初始账户的公司行为事件，Date 表示生效时间。
+// 拆股会换算持仓、挂单和缓存价格；现金分红在除息日只增加账户现金。
+func Run(ctx context.Context, account portfolio.Account, bars []SymbolBar, onBar StrategyFunc, corporateActions ...datasource.CorporateAction) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
@@ -78,16 +79,18 @@ func Run(ctx context.Context, account portfolio.Account, bars []SymbolBar, onBar
 	for _, item := range bars {
 		universe[item.Symbol] = struct{}{}
 	}
-	splits = slices.Clone(splits)
-	for _, split := range splits {
-		if _, ok := universe[split.Symbol]; !ok || split.Date.IsZero() {
-			return Result{}, fmt.Errorf("split requires a backtest symbol and effective time: %q at %s", split.Symbol, split.Date)
+	corporateActions = slices.Clone(corporateActions)
+	for _, action := range corporateActions {
+		if _, ok := universe[action.Symbol]; !ok || action.Date.IsZero() {
+			return Result{}, fmt.Errorf("corporate action requires a backtest symbol and effective time: %q at %s", action.Symbol, action.Date)
 		}
-		if split.Type != datasource.ActionSplit && split.Type != datasource.ActionReverseSplit {
-			return Result{}, fmt.Errorf("unsupported backtest corporate action: %q", split.Type)
+		switch action.Type {
+		case datasource.ActionSplit, datasource.ActionReverseSplit, datasource.ActionDividend:
+		default:
+			return Result{}, fmt.Errorf("unsupported backtest corporate action: %q", action.Type)
 		}
 	}
-	slices.SortStableFunc(splits, func(a, b datasource.CorporateAction) int { return a.Date.Compare(b.Date) })
+	slices.SortStableFunc(corporateActions, func(a, b datasource.CorporateAction) int { return a.Date.Compare(b.Date) })
 	marks := make(map[string]float64, len(universe))
 	openingBars := make(map[string]datasource.Bar, len(universe))
 	pending := make(map[string][]matcher.Order, len(universe))
@@ -103,12 +106,20 @@ func Run(ctx context.Context, account portfolio.Account, bars []SymbolBar, onBar
 			return Result{}, fmt.Errorf("bar %d: timestamps must be nonzero and ordered", start+1)
 		}
 
-		// 拆股生效后，旧持仓、挂单和缓存价格要先切到新股数口径，再用本轮开盘价撮合。
-		for len(splits) > 0 && !splits[0].Date.After(timestamp) {
-			if err := applySplit(&result, splits[0], pending, marks); err != nil {
+		// 公司行为生效后，账户要先切到新口径，再用本轮开盘价撮合。
+		// 拆股会换算持仓、挂单和缓存价格；分红只增加现金。
+		for len(corporateActions) > 0 && !corporateActions[0].Date.After(timestamp) {
+			action := corporateActions[0]
+			corporateActions = corporateActions[1:]
+			var err error
+			if action.Type == datasource.ActionDividend {
+				err = applyDividend(&result, action)
+			} else {
+				err = applySplit(&result, action, pending, marks)
+			}
+			if err != nil {
 				return Result{}, err
 			}
-			splits = splits[1:]
 		}
 
 		// 先收齐同一时间点的行情。本轮只能撮合此前提交且所属标的已有新 bar 的订单。
@@ -211,6 +222,17 @@ func applySplit(result *Result, split datasource.CorporateAction, pending map[st
 			return fmt.Errorf("%s: invalid post-split mark for %s", split.Date, split.Symbol)
 		}
 		marks[split.Symbol] = mark
+	}
+	result.Account = next
+	result.Ledger = append(result.Ledger, entries...)
+	return nil
+}
+
+// applyDividend 把除息分红计入账户现金；分红不调整持仓、挂单和价格口径。
+func applyDividend(result *Result, dividend datasource.CorporateAction) error {
+	next, entries, err := portfolio.ApplyCorporateAction(result.Account, dividend)
+	if err != nil {
+		return fmt.Errorf("%s: apply dividend for %s: %w", dividend.Date, dividend.Symbol, err)
 	}
 	result.Account = next
 	result.Ledger = append(result.Ledger, entries...)

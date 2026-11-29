@@ -42,12 +42,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	barList, splits, err := collectBacktestData(yahooRawData, start, end)
+	barList, corporateActions, err := collectBacktestData(yahooRawData, start, end)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	result, err := backtest.RunPython(context.Background(), account, barList, nil, splits...)
+	result, err := backtest.RunPython(context.Background(), account, barList, nil, corporateActions...)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func main() {
 
 func collectBacktestData(responses []datasource.YahooResponse, start, end time.Time) ([]backtest.SymbolBar, []datasource.CorporateAction, error) {
 	var barList []backtest.SymbolBar
-	var splitEvents []datasource.CorporateAction
+	var corporateActionEvents []datasource.CorporateAction
 	for _, response := range responses {
 		info, err := response.Symbols()
 		if err != nil {
@@ -74,16 +74,22 @@ func collectBacktestData(responses []datasource.YahooResponse, start, end time.T
 		}
 		var splits []datasource.CorporateAction
 		for _, action := range actions {
-			if action.Type == datasource.ActionSplit || action.Type == datasource.ActionReverseSplit {
+			// 如果你的行情与 Corporate Action 来自不同时区，应该先统一到交易所时区，再进行日期归一化。对于有精确生效时间的盘中事件，也不应该直接清零时间。
+			date := action.Date
+			action.Date = time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, date.Location())
+			switch action.Type {
+			case datasource.ActionSplit, datasource.ActionReverseSplit:
 				// 日线按交易所当地拆股日生效，拆股当天的 K 线已经采用拆股后的股数口径。
-				date := action.Date
-				action.Date = time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, date.Location())
 				splits = append(splits, action)
-				// 日期参数表示交易日。只有区间内生效的拆股会进入账户事件循环。
-				day := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, time.UTC)
-				if !day.Before(start) && day.Before(end) {
-					splitEvents = append(splitEvents, action)
-				}
+			case datasource.ActionDividend:
+				// 现金分红只增加账户现金，不参与价格还原。
+			default:
+				continue
+			}
+			// 日期参数表示交易日。只有区间内生效的拆股和分红会进入账户事件循环。
+			day := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, time.UTC)
+			if !day.Before(start) && day.Before(end) {
+				corporateActionEvents = append(corporateActionEvents, action)
 			}
 		}
 
@@ -119,5 +125,5 @@ func collectBacktestData(responses []datasource.YahooResponse, start, end time.T
 	slices.SortStableFunc(barList, func(a, b backtest.SymbolBar) int {
 		return a.Bar.Time.Compare(b.Bar.Time)
 	})
-	return barList, splitEvents, nil
+	return barList, corporateActionEvents, nil
 }

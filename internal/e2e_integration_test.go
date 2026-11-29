@@ -366,3 +366,88 @@ func TestBacktestEndToEndNoBarsInRange(t *testing.T) {
 		t.Errorf("bars, splits = %+v, %+v, want nil, nil on error", bars, splits)
 	}
 }
+
+// MSFT 缺 Day3 行情（缺口）:Day2 的 MSFT 订单必须等到 MSFT 的下一根 bar(Day4)才成交,
+// 成交时间在 Day4 而非 Day3 即缺口等待语义证据。AAPL 行情完整用于对照时间轴。
+func TestBacktestEndToEndOrderWaitsAcrossDataGap(t *testing.T) {
+	// Arrange:AAPL Day1-4(o=c=100/110/120/130);MSFT Day1/2/4(o=c=200/210/230,Day3 缺口)。
+	strategy := fmt.Sprintf(`
+class Strategy:
+    def __init__(self):
+        self.submitted = False
+
+    def on_bar(self, bar):
+        if not self.submitted and bar["symbol"] == "MSFT" and bar["ts"] == %d:
+            self.submitted = True
+            return [{"symbol": "MSFT", "side": "BUY", "type": "MARKET", "qty": 10}]
+        return []
+`, e2eDay2.UnixMilli())
+	aapl := e2eYahooFixture(t, "AAPL", "",
+		[]time.Time{e2eDay1, e2eDay2, e2eDay3, e2eDay4},
+		[][4]float64{{100, 100, 100, 100}, {110, 110, 110, 110}, {120, 120, 120, 120}, {130, 130, 130, 130}},
+		"")
+	msft := e2eYahooFixture(t, "MSFT", "",
+		[]time.Time{e2eDay1, e2eDay2, e2eDay4},
+		[][4]float64{{200, 200, 200, 200}, {210, 210, 210, 210}, {230, 230, 230, 230}},
+		"")
+
+	start := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2024, 1, 9, 0, 0, 0, 0, time.UTC)
+	bars, splits, err := collectBacktestData([]datasource.YahooResponse{aapl, msft}, start, end)
+	if err != nil {
+		t.Fatalf("collectBacktestData: %v", err)
+	}
+	if len(bars) != 7 {
+		t.Fatalf("collectBacktestData returned %d bars, want 7 (AAPL 4 + MSFT 3)", len(bars))
+	}
+
+	account, err := portfolio.NewAccount(e2eInitialCash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := e2ePythonWorker(t, strategy)
+
+	// Act
+	result, err := backtest.RunPython(t.Context(), account, bars, session, splits...)
+	if err != nil {
+		t.Fatalf("RunPython: %v", err)
+	}
+
+	// Assert:订单在 Day2 提交,跨缺口在 Day4 开盘 230 成交。
+	if len(result.Fills) != 1 {
+		t.Fatalf("len(Fills) = %d, want 1: %+v", len(result.Fills), result.Fills)
+	}
+	fill := result.Fills[0]
+	if fill.Symbol != "MSFT" || fill.Side != portfolio.SideBuy ||
+		fill.Qty != 10 || fill.Price != 230 || !fill.Time.Equal(e2eDay4) {
+		t.Errorf("Fills[0] = %+v, want MSFT BUY qty 10 price 230 at %v", fill, e2eDay4)
+	}
+
+	// 现金:1,000,000 - 10×230 = 997,700。
+	if got := result.Account.Cash(); got != 997700 {
+		t.Errorf("Account.Cash() = %v, want 997700", got)
+	}
+
+	// 净值序列 4 个点全为 1e6(Day4 = 997,700 + 10×230)。
+	wantEquity := []backtest.EquityPoint{
+		{Time: e2eDay1, Value: 1000000},
+		{Time: e2eDay2, Value: 1000000},
+		{Time: e2eDay3, Value: 1000000},
+		{Time: e2eDay4, Value: 1000000},
+	}
+	if len(result.Equity) != len(wantEquity) {
+		t.Fatalf("len(Equity) = %d, want %d: %+v", len(result.Equity), len(wantEquity), result.Equity)
+	}
+	for i, want := range wantEquity {
+		if got := result.Equity[i]; !got.Time.Equal(want.Time) || got.Value != want.Value {
+			t.Errorf("Equity[%d] = %+v, want %+v", i, got, want)
+		}
+	}
+
+	if len(result.RejectedOrders) != 0 {
+		t.Errorf("RejectedOrders = %+v, want none", result.RejectedOrders)
+	}
+	if len(result.UnfilledOrders) != 0 {
+		t.Errorf("UnfilledOrders = %+v, want none", result.UnfilledOrders)
+	}
+}

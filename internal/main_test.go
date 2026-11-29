@@ -182,6 +182,37 @@ func TestCollectBacktestDataTreatsReverseSplitsAsSplits(t *testing.T) {
 	}
 }
 
+func TestCollectBacktestDataCollectsDividends(t *testing.T) {
+	// Arrange
+	response := mustYahooResponse(t, `{"chart":{"result":[{
+		"meta":{"symbol":"AAPL","exchangeTimezoneName":"America/New_York"},
+		"timestamp":[1598621400,1598880600],
+		"indicators":{"quote":[{"open":[25,26],"high":[25,26],"low":[25,26],"close":[25,26],"volume":[100,100]}]},
+		"events":{"dividends":{"1598893200":{"date":1598893200,"amount":0.82}}}
+	}]}}`)
+	start := time.Date(2020, 8, 28, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2020, 9, 2, 0, 0, 0, 0, time.UTC)
+
+	// Act
+	bars, actions, err := collectBacktestData([]datasource.YahooResponse{response}, start, end)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("collectBacktestData returned error: %v", err)
+	}
+	if len(actions) != 1 || actions[0].Type != datasource.ActionDividend || actions[0].Symbol != "AAPL" ||
+		actions[0].CashPerShare != 0.82 {
+		t.Errorf("actions = %+v, want one AAPL dividend of 0.82 per share", actions)
+	}
+	if !actions[0].Date.Equal(time.Date(2020, 8, 31, 4, 0, 0, 0, time.UTC)) {
+		t.Errorf("dividend date = %s, want 2020-08-31 midnight America/New_York", actions[0].Date)
+	}
+	// 分红不参与价格还原：收盘价保持原始口径。
+	if len(bars) != 2 || bars[0].Bar.Close != 25 || bars[1].Bar.Close != 26 {
+		t.Errorf("bars = %+v, want closes unchanged at 25 and 26", bars)
+	}
+}
+
 func TestCollectBacktestDataIncludesStartAndExcludesEnd(t *testing.T) {
 	// Arrange
 	start := time.Date(2020, 8, 28, 0, 0, 0, 0, time.UTC)
