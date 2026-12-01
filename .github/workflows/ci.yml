@@ -81,7 +81,7 @@ jobs:
 
       # 与本文件 static-analysis 任务的 setup-go@v7 一致使用 tag
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -113,7 +113,7 @@ jobs:
 
       # worker 链路集成测试会拉起真实 Python 子进程
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
